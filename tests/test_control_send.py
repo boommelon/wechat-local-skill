@@ -49,6 +49,13 @@ FAKE_AUTO = SimpleNamespace(PatternId=SimpleNamespace(**{kind: kind for kind in 
 
 
 class ControlSendTests(unittest.TestCase):
+    def setUp(self):
+        # Fixture buttons never empty the editor; keep the 4.2.x posted-click fallback out of these tests.
+        for patcher in (mock.patch.object(module, "post_click"),
+                        mock.patch.object(module, "INVOKE_SETTLE_SECONDS", 0)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_windows_line_endings_are_equivalent_without_ignoring_content(self):
         self.assertTrue(module.same_text("first\r\nsecond", "first\nsecond"))
         self.assertFalse(module.same_text("first\n\nsecond", "first\nsecond"))

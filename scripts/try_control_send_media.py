@@ -10,8 +10,8 @@ import struct
 import time
 
 from try_control_send import (accessibility_gate, click_control, control_preflight,
-                              client_roots, find_one, main_window, pattern, receipt_path,
-                              row_identity, save_receipt, wait_for, walk)
+                              client_roots, find_one, main_window, pattern, pid_argument, post_click,
+                              receipt_path, resolve_pid, row_identity, save_receipt, wait_for, walk)
 from wechat_local.core import AccessError, freshness, open_db, resolve_chat, state_lock
 
 
@@ -96,10 +96,25 @@ def file_dialog(pid):
     return hits[0] if hits else None
 
 
-def reset_matching_file_dialog(pid, path, audit):
+def press_dialog_button(dialog, command, audit, allow_control_input):
+    """Press the file dialog's IDOK/IDCANCEL without moving the real mouse unless input was authorized."""
     import uiautomation as auto
+    import win32api
+    import win32con
     import win32gui
 
+    handle = win32gui.GetDlgItem(dialog.NativeWindowHandle, command)
+    if not handle:
+        raise AccessError("Native file dialog has no matching command button")
+    if allow_control_input:
+        click_control(auto.ControlFromHandle(handle), audit)
+    else:
+        audit["posted_window_messages"] = True
+        win32gui.PostMessage(dialog.NativeWindowHandle, win32con.WM_COMMAND,
+                             win32api.MAKELONG(command, win32con.BN_CLICKED), handle)
+
+
+def reset_matching_file_dialog(pid, path, audit, allow_control_input=True):
     dialog = file_dialog(pid)
     if dialog is None:
         return
@@ -107,16 +122,13 @@ def reset_matching_file_dialog(pid, path, audit):
                       and "文件名" in (control.Name or ""), "Existing file name editor")
     if pattern(editor, "ValuePattern").Value != str(path):
         raise AccessError("Unrelated existing file dialog; no navigation allowed")
-    cancel = win32gui.GetDlgItem(dialog.NativeWindowHandle, 2)
-    if not cancel:
-        raise AccessError("Cannot cancel the matching owned file dialog")
-    click_control(auto.ControlFromHandle(cancel), audit)
+    press_dialog_button(dialog, 2, audit, allow_control_input)
     if not wait_for(lambda: file_dialog(pid) is None, timeout=3):
         raise AccessError("Owned file dialog did not close")
     audit["matching_file_dialog_reset"] = True
 
 
-def prepare_file_dialog(pid, path, audit):
+def prepare_file_dialog(pid, path, audit, allow_control_input=True):
     dialog = file_dialog(pid)
     resumed = dialog is not None
     if not resumed:
@@ -128,7 +140,7 @@ def prepare_file_dialog(pid, path, audit):
                                       if toolbar.ControlTypeName == "ToolBarControl"
                                       for control in walk(toolbar) if control.ControlTypeName == "ButtonControl"]
             raise AccessError("No unique file attachment control")
-        click_control(buttons[0], audit)
+        (click_control if allow_control_input else post_click)(buttons[0], audit)
         dialog = wait_for(lambda: file_dialog(pid), timeout=4)
     if dialog is None:
         raise AccessError("File attachment action did not expose a file dialog")
@@ -141,18 +153,13 @@ def prepare_file_dialog(pid, path, audit):
     if value.IsReadOnly or not value.SetValue(str(path), waitTime=0.2) or value.Value != str(path):
         raise AccessError("Exact file path did not verify in file dialog")
     audit["file_path_verified"] = True
-    import uiautomation as auto
-    import win32gui
-    open_handle = win32gui.GetDlgItem(dialog.NativeWindowHandle, 1)
-    if not open_handle:
-        raise AccessError("Native file dialog has no IDOK action")
-    open_button = auto.ControlFromHandle(open_handle)
     audit["file_open_attempted"] = True
-    click_control(open_button, audit)
+    press_dialog_button(dialog, 1, audit, allow_control_input)
     time.sleep(0.8)
 
 
-def send_image(db, username, path, value, button, editor, receipt, fingerprint, audit, pid):
+def send_image(db, username, path, value, button, editor, receipt, fingerprint, audit, pid,
+               allow_control_input=True):
     baseline = {row_identity(row) for row in db.get_messages(username, 100)}
     if freshness(db)["wal_merge_failed"]:
         raise AccessError("Stale baseline; no media prepared")
@@ -172,7 +179,7 @@ def send_image(db, username, path, value, button, editor, receipt, fingerprint, 
         save_receipt(receipt, saved)
         audit["send_invoked"] = True
         try:
-            click_control(button, audit)
+            (click_control if allow_control_input else post_click)(button, audit)
         except Exception as exc:
             audit["send_error_type"] = type(exc).__name__
         deadline = time.monotonic() + 25
@@ -196,7 +203,7 @@ def send_image(db, username, path, value, button, editor, receipt, fingerprint, 
             time.sleep(0.6)
 
     if audit.get("route") == "file_dialog":
-        prepare_file_dialog(pid, path, audit)
+        prepare_file_dialog(pid, path, audit, allow_control_input)
         submit_and_confirm()
         return
     with file_clipboard(path, audit):
@@ -212,7 +219,7 @@ def send_image(db, username, path, value, button, editor, receipt, fingerprint, 
 def main():
     p = argparse.ArgumentParser(description="纯 Python 图片发送实验，不使用 Computer Use 或截图")
     p.add_argument("--runtime", type=Path, required=True)
-    p.add_argument("--pid", type=int, required=True)
+    p.add_argument("--pid", type=pid_argument, required=True, help="微信主进程 PID，或 auto 自动选择")
     p.add_argument("--chat", required=True)
     p.add_argument("--file", type=Path, action="append", required=True)
     p.add_argument("--request-id", required=True)
@@ -225,8 +232,11 @@ def main():
              else "uia_cf_hdrop_image_send", "screenshots": False,
              "computer_use": False, "dll_injection": False, "operations": []}
     try:
-        if not args.commit or not args.allow_control_input:
-            raise AccessError("Actual media sends require explicit --commit and --allow-control-input")
+        args.pid = resolve_pid(args.pid, audit)
+        if not args.commit:
+            raise AccessError("Actual media sends require explicit --commit")
+        if args.route == "clipboard" and not args.allow_control_input:
+            raise AccessError("The clipboard route pastes with the keyboard and requires --allow-control-input")
         config = json.loads(args.runtime.read_text(encoding="utf-8"))
         if not config.get("account"):
             raise AccessError("Explicitly bound account required")
@@ -266,9 +276,11 @@ def main():
                         continue
                     try:
                         if args.route == "file_dialog":
-                            reset_matching_file_dialog(args.pid, path, operation)
-                        value, button, editor = control_preflight(args.pid, who, operation, True, prefer_search=True)
-                        send_image(db, target["username"], path, value, button, editor, receipt, fingerprint, operation, args.pid)
+                            reset_matching_file_dialog(args.pid, path, operation, args.allow_control_input)
+                        value, button, editor = control_preflight(args.pid, who, operation, args.allow_control_input,
+                                                                  prefer_search=True)
+                        send_image(db, target["username"], path, value, button, editor, receipt, fingerprint, operation,
+                                   args.pid, args.allow_control_input)
                     except Exception as exc:
                         operation["error"] = str(exc)
                         if receipt.exists() and not any(operation.get(key) for key in

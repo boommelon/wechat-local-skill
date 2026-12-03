@@ -7,18 +7,45 @@ import ctypes
 import hashlib
 import json
 from pathlib import Path
+import struct
 import time
 
 from wechat_local.core import (AccessError, freshness, open_db, protect_directory,
-                               resolve_chat, state_dir, state_lock)
+                               resolve_chat, running_clients, state_dir, state_lock)
 
 
 PROFILE_HASH = "10f8e995453e2da46d4f2b5080cd6da1f13cc5147746adc119ceae38cb039de5"
 GATE_RVA = 0x0B135C38
+# 未知版本按代码特征定位开关：比较 accessibility_enable_scheme == "enable" 的指令
+# (mov edx,'enab' ... xor ecx,'le') 之后第一个调用的 setter 形如 mov byte ptr [rip+d], cl; ret。
+GATE_ANCHOR = b"\xba\x65\x6e\x61\x62"
+GATE_ANCHOR_NEAR = b"\x81\xf1\x6c\x65\x00\x00"
+# Seconds to wait for WeChat to empty the editor after Invoke before concluding nothing was sent.
+INVOKE_SETTLE_SECONDS = 3.0
 
 
 class AmbiguousControlResults(AccessError):
     pass
+
+
+def pid_argument(value):
+    if value == "auto":
+        return value
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a process id or auto") from None
+
+
+def resolve_pid(value, audit):
+    """auto picks the only running Weixin.exe that loads Weixin.dll (helpers never do)."""
+    if value != "auto":
+        return value
+    mains = [client["pid"] for client in running_clients() if client.get("main")]
+    if len(mains) != 1:
+        raise AccessError("Main Weixin.exe is not unique; pass --pid explicitly")
+    audit["pid_source"] = "auto_weixin_dll"
+    return mains[0]
 
 
 def same_text(actual, expected):
@@ -137,7 +164,51 @@ def click_control(control, audit):
     control.Click(simulateMove=False, waitTime=0.3)
 
 
-def navigate(control, observe, label, timeout=3.0, audit=None, allow_control_input=False):
+NAVIGATION_PROVIDERS = (("SelectionItemPattern", "Select"),
+                        ("InvokePattern", "Invoke"),
+                        ("LegacyIAccessiblePattern", "DoDefaultAction"),
+                        ("LegacyIAccessiblePattern", "Select"))
+# 4.2.x session rows: the default action is a double click that pops the chat into a separate window.
+SESSION_ROW_PROVIDERS = NAVIGATION_PROVIDERS[:2]
+
+
+def post_click(control, audit):
+    """Deliver a left click to the control's own window as posted messages.
+
+    4.2.x send buttons ignore UIA Invoke/default actions. Posted messages neither move the real cursor
+    nor activate the window, so the user's foreground and pointer stay untouched.
+    """
+    import win32api
+    import win32con
+    import win32gui
+    import win32process
+
+    if control.IsOffscreen or not control.IsEnabled:
+        raise AccessError("Target control is not visible and enabled")
+    rect = control.BoundingRectangle
+    if rect.right <= rect.left or rect.bottom <= rect.top:
+        raise AccessError("Target control has an empty rectangle")
+    root = control.GetTopLevelControl().NativeWindowHandle
+    if not root or win32process.GetWindowThreadProcessId(root)[1] != control.ProcessId:
+        raise AccessError("Control root is outside the expected process")
+    point = ((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+    target = win32gui.ChildWindowFromPointEx(root, win32gui.ScreenToClient(root, point), 1 | 2 | 4) or root
+    if win32process.GetWindowThreadProcessId(target)[1] != control.ProcessId:
+        raise AccessError("Posted click target is outside the expected process")
+    x, y = win32gui.ScreenToClient(target, point)
+    position = win32api.MAKELONG(x & 0xFFFF, y & 0xFFFF)
+    audit["coordinates"] = True
+    audit["coordinate_source"] = "uia_bounding_rectangle"
+    audit["posted_window_messages"] = True
+    win32gui.PostMessage(target, win32con.WM_MOUSEMOVE, 0, position)
+    time.sleep(0.1)
+    win32gui.PostMessage(target, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, position)
+    time.sleep(0.08)
+    win32gui.PostMessage(target, win32con.WM_LBUTTONUP, 0, position)
+
+
+def navigate(control, observe, label, timeout=3.0, audit=None, allow_control_input=False, refresh=None,
+             providers=NAVIGATION_PROVIDERS):
     import uiautomation as auto
 
     if allow_control_input:
@@ -156,13 +227,18 @@ def navigate(control, observe, label, timeout=3.0, audit=None, allow_control_inp
         except Exception:
             pass
     # Only navigation may try another provider after a verified no-op.
-    for kind, method in (("SelectionItemPattern", "Select"),
-                         ("InvokePattern", "Invoke"),
-                         ("LegacyIAccessiblePattern", "DoDefaultAction"),
-                         ("LegacyIAccessiblePattern", "Select")):
+    # 4.2.x: Select/Invoke on a search result only dismisses the search list, which also destroys the
+    # control; refresh re-locates the same exact target so the remaining providers still get a chance.
+    tried = False
+    for kind, method in providers:
+        if tried and refresh is not None:
+            control = refresh()
+            if control is None:
+                break
         provider = control.GetPattern(getattr(auto.PatternId, kind))
         if provider is None or (method == "DoDefaultAction" and not provider.DefaultAction):
             continue
+        tried = True
         action = {"provider": kind, "method": method, "effect_verified": False}
         try:
             if kind == "LegacyIAccessiblePattern" and method == "Select":
@@ -313,6 +389,45 @@ def main_window(pid):
     return windows[0], root
 
 
+def locate_gate_rva(raw):
+    """只读扫描 Weixin.dll 文件，返回唯一的开关 RVA；找不到或不唯一时返回 None。"""
+    pe = struct.unpack_from("<I", raw, 0x3C)[0]
+    if raw[pe:pe + 4] != b"PE\0\0":
+        return None
+    count = struct.unpack_from("<H", raw, pe + 6)[0]
+    table = pe + 24 + struct.unpack_from("<H", raw, pe + 20)[0]
+    sections = []
+    for index in range(count):
+        va, rawsize, rawptr = struct.unpack_from("<III", raw, table + 40 * index + 12)
+        flags = struct.unpack_from("<I", raw, table + 40 * index + 36)[0]
+        sections.append((va, rawsize, rawptr, flags))
+
+    def offset(rva):
+        for va, rawsize, rawptr, unused in sections:
+            if va <= rva < va + rawsize:
+                return rawptr + rva - va
+        return None
+
+    gates = set()
+    for va, rawsize, rawptr, flags in sections:
+        if not flags & 0x20000000:
+            continue
+        code = raw[rawptr:rawptr + rawsize]
+        start = code.find(GATE_ANCHOR)
+        while start != -1:
+            if GATE_ANCHOR_NEAR in code[start:start + 24]:
+                for index in range(start, min(start + 0x600, len(code) - 5)):
+                    if code[index] != 0xE8:
+                        continue
+                    target = va + index + 5 + struct.unpack_from("<i", code, index + 1)[0]
+                    setter = offset(target)
+                    if setter is not None and raw[setter:setter + 2] == b"\x88\x0d" and raw[setter + 6] == 0xC3:
+                        gates.add(target + 6 + struct.unpack_from("<i", raw, setter + 2)[0])
+                        break
+            start = code.find(GATE_ANCHOR, start + 1)
+    return gates.pop() if len(gates) == 1 else None
+
+
 @contextlib.contextmanager
 def accessibility_gate(pid, allowed, audit):
     import win32api
@@ -335,9 +450,17 @@ def accessibility_gate(pid, allowed, audit):
             raise AccessError("Loaded Weixin.dll is not unique")
         base = modules[0]
         path = Path(win32process.GetModuleFileNameEx(handle, base))
-        if hashlib.sha256(path.read_bytes()).hexdigest() != PROFILE_HASH:
-            raise AccessError("Unrecognized Weixin.dll hash; no memory change allowed")
-        address = base + GATE_RVA
+        image = path.read_bytes()
+        if hashlib.sha256(image).hexdigest() == PROFILE_HASH:
+            gate_rva = GATE_RVA
+            audit["accessibility_profile"] = "4.1.15.13"
+        else:
+            gate_rva = locate_gate_rva(image)
+            if gate_rva is None:
+                raise AccessError("Accessibility flag not located uniquely in Weixin.dll; no memory change allowed")
+            audit["accessibility_profile"] = "signature"
+        audit["accessibility_gate_rva"] = hex(gate_rva)
+        address = base + gate_rva
 
         def read_byte():
             value, done = ctypes.c_ubyte(), ctypes.c_size_t()
@@ -424,6 +547,23 @@ def control_preflight(pid, who, audit, allow_control_input=False, prefer_search=
             audit["session_candidates"] = exc.candidates
             # Do not pick an ambiguous session; a separate exact search may resolve it.
             selected = None
+
+        def target_open():
+            return refreshed(lambda current: any(target_input(c, who) for c in walk(current)))
+
+        session_opened = False
+        if selected is not None and not allow_control_input:
+            audit["stage"] = "chat_selection"
+            audit["chat_selection_attempted"] = True
+            try:
+                root = navigate(selected, target_open, "Exact session item", audit=audit,
+                                providers=SESSION_ROW_PROVIDERS)
+                session_opened = True
+            except AccessError:
+                # The row could not be activated in place; the exact search opens chats in the main window.
+                audit["session_row_fallback_to_search"] = True
+                root = auto.ControlFromHandle(hwnd)
+                selected = None
         if selected is None:
             audit["stage"] = "search_open"
             boxes = [control for control in walk(root)
@@ -455,11 +595,27 @@ def control_preflight(pid, who, audit, allow_control_input=False, prefer_search=
                 root = auto.ControlFromHandle(hwnd)
                 audit["control_summary"] = safe_summary(root)
                 raise AccessError("No unique exact result from control search")
-        audit["stage"] = "chat_selection"
-        audit["chat_selection_attempted"] = True
-        root = navigate(selected, lambda: refreshed(lambda current: any(
-            target_input(c, who) for c in walk(current))), "Exact chat item", audit=audit,
-            allow_control_input=allow_control_input)
+
+            def research():
+                # Re-enter only our own exact query into an empty or already-identical search box.
+                boxes = [control for control in walk(auto.ControlFromHandle(hwnd))
+                         if control.ControlTypeName == "EditControl" and control.Name == "搜索"]
+                if len(boxes) != 1:
+                    return None
+                value = pattern(boxes[0], "ValuePattern")
+                if value.Value not in ("", who) or value.IsReadOnly:
+                    return None
+                if value.Value != who and (not value.SetValue(who, waitTime=0.8) or value.Value != who):
+                    return None
+                audit["search_refreshed"] = audit.get("search_refreshed", 0) + 1
+                return wait_for(lambda: exact_search_item(client_roots(pid, hwnd), who, audit))
+        else:
+            research = None
+        if not session_opened:
+            audit["stage"] = "chat_selection"
+            audit["chat_selection_attempted"] = True
+            root = navigate(selected, target_open, "Exact chat item", audit=audit,
+                            allow_control_input=allow_control_input, refresh=research)
         audit["target_chat_open_confirmed"] = True
     audit["stage"] = "chat_input"
     editor = find_one(root, lambda control: target_input(control, who), "Exact target chat input")
@@ -542,6 +698,12 @@ def send_once(db, username, value, button, text, audit, receipt, fingerprint, ti
                 audit["invoke_reported_success"] = bool(invoke(button))
         except Exception as exc:
             audit["invoke_error_type"] = type(exc).__name__
+        # WeChat empties the editor once a message is sent. If the exact text is still there after Invoke,
+        # nothing was sent (4.2.x buttons ignore UIA actions), so one posted click cannot double-send.
+        if not allow_control_input and not wait_for(lambda: not same_text(value.Value, text),
+                                                  timeout=INVOKE_SETTLE_SECONDS):
+            audit["send_action"] = "posted_click_after_ineffective_invoke"
+            post_click(button, audit)
         deadline = time.monotonic() + timeout
         while True:
             rows = db.get_messages(username, 100)
@@ -606,7 +768,7 @@ def reconcile_receipt(db, username, text, path, fingerprint, confirmed_record):
 
 def main():
     p = argparse.ArgumentParser(description="纯 Python UIA 控件发送实验；不使用 Computer Use 或截图")
-    p.add_argument("--pid", type=int, required=True)
+    p.add_argument("--pid", type=pid_argument, required=True, help="微信主进程 PID，或 auto 自动选择")
     p.add_argument("--runtime", type=Path, required=True)
     p.add_argument("--chat", default="filehelper")
     p.add_argument("--text", default="Codex 微信接口测试")
@@ -634,6 +796,7 @@ def main():
              "dll_injection": False, "temporary_accessibility_change": False,
              "send_invoked": False, "local_outgoing_confirmed": False}
     try:
+        args.pid = resolve_pid(args.pid, audit)
         config = json.loads(args.runtime.read_text(encoding="utf-8"))
         if not config.get("account"):
             raise AccessError("Control experiments require an explicitly bound runtime account")

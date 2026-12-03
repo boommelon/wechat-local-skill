@@ -64,6 +64,25 @@ def state_lock():
         win32api.CloseHandle(handle)
 
 
+def loads_weixin_dll(pid: int) -> bool | None:
+    """The main client is the only Weixin.exe that loads Weixin.dll; helpers run with --type flags."""
+    import win32api
+    import win32con
+    import win32process
+
+    try:
+        handle = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, pid)
+    except Exception:
+        return None
+    try:
+        return any(win32process.GetModuleFileNameEx(handle, module).lower().endswith("\\weixin.dll")
+                   for module in win32process.EnumProcessModules(handle))
+    except Exception:
+        return None
+    finally:
+        handle.Close()
+
+
 def running_clients() -> list[dict]:
     import psutil
     import win32api
@@ -79,6 +98,7 @@ def running_clients() -> list[dict]:
             item["version"] = ".".join(map(str, (high >> 16, high & 65535, low >> 16, low & 65535)))
         except (OSError, TypeError):
             item["version"] = None
+        item["main"] = loads_weixin_dll(process.pid)
         clients.append(item)
     return clients
 

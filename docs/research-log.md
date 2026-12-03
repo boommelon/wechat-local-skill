@@ -166,3 +166,14 @@ python -X utf8 scripts/try_control_send.py --pid <confirmed-main-PID> --runtime 
 
 - 新增搜索、卡片摘要、分片游标、群成员查询及按时间窗导出。游标只有在调用方确认后才写入本地检查点；相同消息在搜索与增量输出中使用相同证据 ID。
 - Windows x64、Python 3.13、微信 4.2.0.13：实际验证单会话日期搜索、分页至空页、文件/引用/链接分类、群成员查询和定向 Markdown 导出。公开测试使用合成数据覆盖同序号跨分片、旧时间戳迟到、游标跨会话误用和重复确认等情况。没有测试发送或朋友圈写入。
+
+## 2026-12-03：4.2.x 发送适配（特征码定位标志、搜索/列表激活与投递点击）
+
+- Windows 11 x64、Python 3.11.9、微信 4.2.1.8：读取（doctor、sessions、history）全部通过；控件发送因 `Unrecognized Weixin.dll hash` 被拒。该版本默认 UIA 树只暴露两个 Pane，必须临时打开可访问性标志。
+- 静态分析：`accessibility_enable_scheme` 与 `"enable"` 的比较以 `mov edx,'enab'` 与 `xor ecx,'le'` 实现，其后第一个调用的 setter 为 `mov byte ptr [rip+d], cl; ret`，写入地址即标志。只读扫描 `Weixin.dll` 文件定位，4.1.15.13（哈希与原固定配置一致，结果等于 `0x0B135C38`）、4.2.0.9（`0xB4F7C08`）、4.2.1.8（`0xB61A538`）、4.2.1.11（`0xB622778`）均唯一命中；纯 `struct` 实现与 capstone 反汇编结果一致。安装包来自公开版本存档，仅提取 `Weixin.dll`，不纳入仓库。
+- 另试过不改内存的读屏器路线：把 `HKCU\Software\Microsoft\Narrator\NoRoam\RunningState` 临时设为 1，两次各约 90 秒内标志仍为 0，注册表已恢复；未采用。
+- 4.2.1.8 实测：搜索结果项（`mmui::XTableCell` / `SearchContentCellView`）的选择和 Invoke 只关闭搜索面板，控件随即失效，原实现后续接口拿到的是失效控件；`LegacyIAccessible` 默认动作（“双击”）在主窗口打开会话。会话列表项（`mmui::ChatSessionCell`）选择和 Invoke 无效，默认动作“双击”会弹出独立聊天窗口（试验中弹出一个，已关闭）。
+- 发送按钮 `mmui::XOutlineButton` 的 Invoke 与默认动作（“按”）均返回成功但未发送，正文留在输入框；数据库无新增记录。向按钮所在 Qt 顶层窗口投递 `WM_MOUSEMOVE`/`WM_LBUTTONDOWN`/`WM_LBUTTONUP` 后输入框被清空，唯一新增出站记录确认；真实鼠标位置和前台窗口均未改变。
+- 修正：未知哈希时按特征码定位且必须唯一；导航可在控件失效后重新精确搜索；会话列表项不使用默认动作，失败回退搜索；Invoke 后正文仍完整保留才投递一次点击，正文已变化则不再点击。图片脚本在未授权控件输入时同样使用投递点击和文件框 IDOK/IDCANCEL 命令消息。文字与 PNG 均在文件传输助手完成唯一出站回读，未使用 `--allow-control-input`、键盘、截图或 DLL 注入，标志每次恢复为 0。
+- 试验中一次文字发送因调用方 PowerShell 5 以 GBK 读取无 BOM 的 UTF-8 脚本，正文变成乱码；Invoke 未发送，乱码草稿逐字核对后清除。这是调用环境问题，非脚本逻辑。
+

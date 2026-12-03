@@ -24,7 +24,7 @@ def capabilities():
                            "search": "implemented", "changes": "implemented", "members": "implemented",
                            "export": "implemented",
                            "send_text": "native_profile_unresolved",
-                           "send_text_uia_script": "verified_opt_in_profile",
+                           "send_text_uia_script": "verified_opt_in_profile_or_code_signature",
                            "send_image_uia_script": "verified_opt_in_file_dialog_profile",
                            "moment_publish": "native_profile_unresolved",
                            "moment_like": "native_profile_unresolved",
@@ -33,15 +33,20 @@ def capabilities():
             "experimental_control_send": {
                 "script": "scripts/try_control_send.py", "default_enabled": False,
                 "verified_client_version": "4.1.15.13", "native_interface": False,
+                "verified_client_versions": ["4.1.15.13", "4.2.1.8"],
                 "profile_sha256": "10f8e995453e2da46d4f2b5080cd6da1f13cc5147746adc119ceae38cb039de5",
+                "accessibility_flag": "pinned_profile_hash_or_unique_code_signature",
                 "requires_explicit_authorization": ["recipient_and_text", "temporary_accessibility", "control_input"],
                 "verified_route": "uia_located_mouse_click_and_value_pattern",
+                "verified_route_without_control_input": "uia_value_pattern_and_posted_click_4.2.1.8",
                 "keyboard_fallback": "unit_tested_not_live_verified",
                 "confirmation": "unique_new_outgoing_record_via_message_shard_Name2Id"},
             "experimental_image_send": {
                 "script": "scripts/try_control_send_media.py", "default_enabled": False,
                 "verified_route": "uia_file_dialog_and_control_click",
                 "verified_client_version": "4.1.15.13", "formats": ["png", "jpeg"],
+                "verified_client_versions": ["4.1.15.13", "4.2.1.8"],
+                "verified_route_without_control_input": "posted_click_and_dialog_command_4.2.1.8",
                 "live_verified_formats": ["png"],
                 "native_interface": False, "screenshots": False,
                 "clipboard_route": "unverified; unsupported handle formats refused_without_mutation",
@@ -60,6 +65,21 @@ def nonnegative(value):
     if n < 0:
         raise argparse.ArgumentTypeError("offset cannot be negative")
     return n
+
+
+def local_time(value):
+    try:
+        return datetime.fromtimestamp(value).isoformat(timespec="seconds") if value else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def readable(row, redact=False):
+    if redact:
+        row = review.redact_message(row)
+    if "create_time" in row:
+        row = dict(row, create_time_text=local_time(row["create_time"]))
+    return row
 
 
 def timestamp(value):
@@ -85,6 +105,7 @@ def parser():
     h.add_argument("--chat", required=True)
     h.add_argument("--limit", type=bounded, default=20)
     h.add_argument("--offset", type=nonnegative, default=0)
+    h.add_argument("--redact", action="store_true", help="mask common numbers and email like export")
     for name in ("search", "export", "changes", "members"):
         cmd = subs.add_parser(name)
         cmd.add_argument("--chat", required=True)
@@ -97,6 +118,7 @@ def parser():
             cmd.add_argument("--query", required=True)
             cmd.add_argument("--sender", help="me, incoming or exact sender username")
             cmd.add_argument("--context", type=int, choices=range(6), default=1)
+            cmd.add_argument("--redact", action="store_true", help="mask common numbers and email like export")
         if name == "changes":
             cmd.add_argument("--cursor")
             cmd.add_argument("--checkpoint")
@@ -127,9 +149,12 @@ def execute(args):
     if args.command == "status":
         clients = running_clients()
         versions = sorted({p.get("version") for p in clients if p.get("version")})
+        verified = capabilities()["experimental_control_send"]["verified_client_versions"]
         return {"processes": clients, "capabilities": capabilities(),
                 "current_profile": {"client_versions": versions, "read_health": "run_doctor",
+                                    "main_pids": [p["pid"] for p in clients if p.get("main")],
                                     "uia_send": "needs_hash_preflight" if versions == ["4.1.15.13"]
+                                    else "needs_signature_preflight" if versions and set(versions) <= set(verified)
                                     else "not_verified_for_running_client"}}
     if args.command == "accounts":
         root, accounts = account_list(args.db_dir)
@@ -169,11 +194,14 @@ def execute(args):
             rows = db.get_sessions(args.limit)
             for row in rows:
                 row["display_name"] = db.get_nickname(row["username"])
+                row["last_time_text"] = local_time(row.get("last_time"))
             result = {"sessions": rows}
         elif args.command == "history":
             target = resolve_chat(db, args.chat)
-            result = {"chat": target, "messages": [public_message(row) for row in
+            result = {"chat": target, "messages": [readable(public_message(row), args.redact) for row in
                        db.get_messages(target["username"], args.limit, args.offset)]}
+            if args.redact:
+                result["redaction"] = review.REDACTION
         elif args.command in ("search", "changes", "members", "export"):
             target = resolve_chat(db, args.chat)
             user = target["username"]
@@ -197,6 +225,12 @@ def execute(args):
                         if not args.query.strip():
                             raise AccessError("--query must not be blank")
                         result = review.search(rows, args)
+                        for hit in result["hits"]:
+                            hit["match"] = readable(hit["match"], args.redact)
+                            hit["before"] = [readable(row, args.redact) for row in hit["before"]]
+                            hit["after"] = [readable(row, args.redact) for row in hit["after"]]
+                        if args.redact:
+                            result["redaction"] = review.REDACTION
                     else:
                         result = review.export(rows, args.out, args.format)
             result["chat"] = target

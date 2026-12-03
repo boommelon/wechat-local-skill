@@ -156,12 +156,22 @@ def search(rows, args):
 
 PII = re.compile(r"(?<!\d)(?:\d{17}[\dXx]|\d{15,19}|(?:\+?86[- ]?)?1[3-9]\d{9})(?!\d)")
 EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
+REDACTION = "common_numbers_and_email; not anonymous"
+
+
+def redact(value):
+    return EMAIL.sub("[email]", PII.sub("[number]", value)) if isinstance(value, str) else value
+
+
+def redact_message(row):
+    """Mask the readable text of a public message the same way export does."""
+    safe = dict(row, content=redact(row.get("content")))
+    if isinstance(row.get("card"), dict):
+        safe["card"] = {k: redact(v) for k, v in row["card"].items()}
+    return safe
 
 
 def export(rows, path, fmt):
-    def redact(value):
-        return EMAIL.sub("[email]", PII.sub("[number]", value)) if isinstance(value, str) else value
-
     count = 0
     with Path(path).open("x", encoding="utf8") as out:
         try:
@@ -184,4 +194,4 @@ def export(rows, path, fmt):
             out.close()
             Path(path).unlink(missing_ok=True)
             raise
-    return {"exported": count, "format": fmt, "redaction": "common_numbers_and_email; not anonymous"}
+    return {"exported": count, "format": fmt, "redaction": REDACTION}
